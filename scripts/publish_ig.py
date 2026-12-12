@@ -105,6 +105,22 @@ def _next_label(state: dict) -> str | None:
     return next((l for l in _ordered_queue(state) if l not in state["posted"]), None)
 
 
+def _group(label: str) -> str | None:
+    """菜名含「 - 」代表是系列貼文（例如「一鴨三吃 - 烤鴨」），前半段是系列名，同系列合併成一篇多張輪播貼文。"""
+    return label.split(" - ", 1)[0].strip() if " - " in label else None
+
+
+def _next_batch(state: dict) -> list[str]:
+    """下一次要發的所有篇：一般是 1 篇；下一篇屬於系列的話，該系列還沒發的全部一起（依佇列順序）。"""
+    label = _next_label(state)
+    if not label:
+        return []
+    group = _group(label)
+    if not group:
+        return [label]
+    return [l for l in _ordered_queue(state) if l not in state["posted"] and _group(l) == group]
+
+
 def _next_due(state: dict) -> datetime | None:
     """下次發文時間 = 上次 API 發文那天 + 間隔天數的當地 POST_TIME；用「日期」算而不是精確
     相隔幾小時，這樣 GitHub cron 延遲幾十分鐘也不會讓下一篇整整晚一天。"""
@@ -191,32 +207,70 @@ def _publish_one(label: str) -> str:
     return _graph("POST", f"{user_id}/media_publish", {"creation_id": container, "access_token": token})["id"]
 
 
+def _wait_finished(container: str, token: str, what: str) -> None:
+    for _ in range(30):
+        status = _graph("GET", container, {"fields": "status_code", "access_token": token}).get("status_code")
+        if status == "FINISHED":
+            return
+        if status in ("ERROR", "EXPIRED"):
+            raise SystemExit(f"IG 處理圖片失敗（status={status}）：{what}")
+        time.sleep(5)
+    raise SystemExit(f"等 IG 處理圖片逾時：{what}")
+
+
+def _publish_carousel(labels: list[str]) -> str:
+    """同系列的多張圖發成一篇輪播（最多 10 張），貼文文字是系列名。"""
+    user_id = _secret("IG_USER_ID")
+    token = _secret("IG_ACCESS_TOKEN")
+    children = []
+    for label in labels:
+        url = _image_url(label)
+        _check_image_url(url)
+        child = _graph("POST", f"{user_id}/media", {
+            "image_url": url, "is_carousel_item": "true", "access_token": token,
+        })["id"]
+        _wait_finished(child, token, label)
+        children.append(child)
+    container = _graph("POST", f"{user_id}/media", {
+        "media_type": "CAROUSEL", "children": ",".join(children),
+        "caption": _group(labels[0]), "access_token": token,
+    })["id"]
+    _wait_finished(container, token, _group(labels[0]))
+    return _graph("POST", f"{user_id}/media_publish", {"creation_id": container, "access_token": token})["id"]
+
+
 def cmd_next(_args) -> None:
     state = _load_state()
-    label = _next_label(state)
+    batch = _next_batch(state)
     remaining = sum(1 for l in _queue() if l not in state["posted"])
-    if not label:
+    if not batch:
         print("佇列是空的：output/ 的成品都發過了。")
         return
     due = _next_due(state)
     when = "下一次排程執行時就會發" if not due or due <= _now() else f"{due:%Y-%m-%d %H:%M} 之後的第一次排程執行"
-    print(f"下一篇：{label}（貼文文字：{_caption(label)}）\n時間：{when}\n佇列剩 {remaining} 張")
+    names = "、".join(batch)
+    caption = _group(batch[0]) if len(batch) > 1 else _caption(batch[0])
+    print(f"下一篇：{names}（貼文文字：{caption}）"
+          + (f"——同系列 {len(batch)} 張合成一篇輪播" if len(batch) > 1 else "")
+          + f"\n時間：{when}\n佇列剩 {remaining} 張")
 
 
 def cmd_publish(args) -> None:
     state = _load_state()
-    label = _next_label(state)
-    if not label:
+    batch = _next_batch(state)
+    if not batch:
         print("佇列是空的，沒有可以發的。")
         return
     due = _next_due(state)
     if not args.force and due and _now() < due:
         print(f"還沒到發文時間（{due:%Y-%m-%d %H:%M} 之後），這次不發。")
         return
-    media_id = _publish_one(label)
-    state["posted"][label] = {"posted_at": _now().isoformat(timespec="seconds"), "media_id": media_id, "source": "api"}
+    media_id = _publish_one(batch[0]) if len(batch) == 1 else _publish_carousel(batch)
+    now = _now().isoformat(timespec="seconds")
+    for label in batch:  # 輪播裡的每張都記成已發（共用同一個 media_id）
+        state["posted"][label] = {"posted_at": now, "media_id": media_id, "source": "api"}
     _save_state(state)
-    print(f"已發布：{label}（media_id={media_id}）")
+    print(f"已發布：{'、'.join(batch)}（media_id={media_id}）" + (f"，共 {len(batch)} 張輪播" if len(batch) > 1 else ""))
 
 
 def cmd_check(_args) -> None:
@@ -284,7 +338,19 @@ def cmd_set_priority(args) -> None:
 def cmd_schedule(args) -> None:
     """推算接下來每一篇的預計發文日（假設每次都準時發出）。"""
     state = _load_state()
-    pending = [l for l in _ordered_queue(state) if l not in state["posted"]]
+    # 同系列合成一天（顯示成「A + B + C」）
+    pending, seen = [], set()
+    for l in _ordered_queue(state):
+        if l in state["posted"]:
+            continue
+        g = _group(l)
+        if g:
+            if g in seen:
+                continue
+            seen.add(g)
+            pending.append(" + ".join(m for m in _ordered_queue(state) if m not in state["posted"] and _group(m) == g))
+        else:
+            pending.append(l)
     due = _next_due(state) or datetime.combine(_now().date(), POST_TIME, LOCAL_TZ)
     if due < _now():
         due = datetime.combine(_now().date(), POST_TIME, LOCAL_TZ)
